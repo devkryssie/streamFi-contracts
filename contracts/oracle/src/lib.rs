@@ -112,6 +112,24 @@ pub struct OracleConfig {
     /// Maximum allowable age (in seconds) of a price submission before it is
     /// treated as stale by [`TwapOracle::get_twap_price`] or [`TwapOracle::is_price_stale`].
     pub max_staleness: u64,
+    /// Absolute upper-bound ceiling for submitted prices. When non-zero,
+    /// [`TwapOracle::submit_price`] rejects any `price > max_price` with
+    /// [`Error::PriceExceedsMaxPrice`] before the value enters the TWAP
+    /// window. Set to `0` to disable the ceiling (unlimited).
+    ///
+    /// This catches fat-fingered or malicious admin key submissions that
+    /// would otherwise corrupt the TWAP median until enough correct
+    /// observations roll it out — see issue #226.
+    pub max_price: u64,
+    /// Minimum number of seconds a feeder must wait between their own
+    /// consecutive submissions. A feeder whose real price feed has gone stale
+    /// would otherwise be able to re-submit the *same* number repeatedly,
+    /// keeping `updated_at` fresh and defeating per-feeder staleness protection
+    /// (issue #390). Set to `0` to disable rate-limiting. When non-zero,
+    /// `submit_price` rejects a call from `caller` that arrives less than
+    /// `min_submit_interval` seconds after that feeder's last accepted
+    /// submission, returning [`Error::SubmitTooSoon`].
+    pub min_submit_interval: u64,
 }
 
 #[contracttype]
@@ -181,6 +199,13 @@ pub enum Error {
     InvalidMaxStaleness = 1015,
     /// `Submitters` already holds `MAX_SUBMITTERS` distinct feeders.
     TooManySubmitters = 1016,
+    /// Submitted price exceeds the configured `max_price` ceiling.
+    PriceExceedsMaxPrice = 1017,
+    /// A feeder tried to submit again before `min_submit_interval` seconds
+    /// have elapsed since their last accepted submission. Prevents cheap
+    /// spam-refreshes of `updated_at` that defeat per-feeder staleness
+    /// detection (issue #390).
+    SubmitTooSoon = 1018,
 }
 
 #[contract]
@@ -306,6 +331,11 @@ impl TwapOracle {
     ///   - `asset_peg`: Target asset peg identifier/format.
     ///   - `max_staleness`: Maximum allowable age in seconds for price observations before
     ///     they are deemed stale.
+    ///   - `max_price`: Absolute upper-bound ceiling for submitted prices.
+    ///     When non-zero, [`submit_price`](Self::submit_price) rejects any
+    ///     `price > max_price` with [`Error::PriceExceedsMaxPrice`]. Set to
+    ///     `0` to disable (no ceiling). Catches fat-fingered or malicious
+    ///     submissions before they corrupt the TWAP window (#226).
     ///
     /// # Price Cache Invalidation
     ///
@@ -394,6 +424,12 @@ impl TwapOracle {
     /// submission is tracked independently (`DataKey::Submission`) and
     /// aggregated by `get_twap_price` — no single feeder's price is trusted
     /// unconditionally.
+    ///
+    /// If `OracleConfig::max_price` is non-zero, the submitted `price` must
+    /// not exceed that ceiling; otherwise [`Error::PriceExceedsMaxPrice`] is
+    /// returned before any state is mutated. This catches fat-fingered or
+    /// malicious submissions at submission time rather than letting them
+    /// propagate into the TWAP window — see issue #226.
     pub fn submit_price(env: Env, caller: Address, price: u64) -> Result<(), Error> {
         if is_paused(&env) {
             return Err(Error::ContractPaused);
@@ -404,7 +440,38 @@ impl TwapOracle {
             return Err(Error::InvalidPrice);
         }
 
+        // Enforce the configured `max_price` ceiling when present. If the
+        // oracle has not been configured yet there is no ceiling to enforce
+        // (identical to `max_price == 0`), so submission is not blocked — see
+        // issue #226.
         let now = env.ledger().timestamp();
+
+        if let Some(config) = env
+            .storage()
+            .instance()
+            .get::<_, OracleConfig>(&DataKey::Config)
+        {
+            if config.max_price != 0 && price > config.max_price {
+                return Err(Error::PriceExceedsMaxPrice);
+            }
+
+            // Rate-limit: reject a re-submission from this feeder if it arrives
+            // before `min_submit_interval` seconds have elapsed since their last
+            // accepted submission. A zero interval disables rate-limiting. This
+            // prevents a stale feeder from keeping `updated_at` artificially
+            // fresh by re-submitting the same price repeatedly (issue #390).
+            if config.min_submit_interval > 0 {
+                if let Some(last) = env
+                    .storage()
+                    .persistent()
+                    .get::<_, PriceData>(&DataKey::Submission(caller.clone()))
+                {
+                    if now.saturating_sub(last.updated_at) < config.min_submit_interval {
+                        return Err(Error::SubmitTooSoon);
+                    }
+                }
+            }
+        }
         let data = PriceData {
             price,
             updated_at: now,
@@ -450,44 +517,46 @@ impl TwapOracle {
     /// - `OracleLocked` if called while the re-entrancy guard is already held
     ///   (see the nested-lock warning on `calculate_fiat_stream_payout`).
     pub fn get_twap_price(env: Env) -> Result<u64, Error> {
-        with_guard(&env, || {
-            let config: OracleConfig = env
-                .storage()
-                .instance()
-                .get(&DataKey::Config)
-                .ok_or(Error::OracleNotConfigured)?;
+        with_guard(&env, || Self::get_twap_price_inner(env.clone()))
+    }
 
-            let submitters: Vec<Address> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::Submitters)
-                .unwrap_or(Vec::new(&env));
+    fn get_twap_price_inner(env: Env) -> Result<u64, Error> {
+        let config: OracleConfig = env
+            .storage()
+            .instance()
+            .get(&DataKey::Config)
+            .ok_or(Error::OracleNotConfigured)?;
 
-            let now = env.ledger().timestamp();
-            let mut fresh_prices: Vec<u64> = Vec::new(&env);
-            let mut saw_any_submission = false;
+        let submitters: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Submitters)
+            .unwrap_or(Vec::new(&env));
 
-            for feeder in submitters.iter() {
-                let submission: Option<PriceData> =
-                    env.storage().persistent().get(&DataKey::Submission(feeder));
-                if let Some(data) = submission {
-                    saw_any_submission = true;
-                    let age = now.saturating_sub(data.updated_at);
-                    if age <= config.max_staleness && data.price != 0 {
-                        fresh_prices.push_back(data.price);
-                    }
+        let now = env.ledger().timestamp();
+        let mut fresh_prices: Vec<u64> = Vec::new(&env);
+        let mut saw_any_submission = false;
+
+        for feeder in submitters.iter() {
+            let submission: Option<PriceData> =
+                env.storage().persistent().get(&DataKey::Submission(feeder));
+            if let Some(data) = submission {
+                saw_any_submission = true;
+                let age = now.saturating_sub(data.updated_at);
+                if age <= config.max_staleness && data.price != 0 {
+                    fresh_prices.push_back(data.price);
                 }
             }
+        }
 
-            if fresh_prices.is_empty() {
-                if saw_any_submission {
-                    return Err(Error::OracleStalePrice);
-                }
-                return Err(Error::NoPriceAvailable);
+        if fresh_prices.is_empty() {
+            if saw_any_submission {
+                return Err(Error::OracleStalePrice);
             }
+            return Err(Error::NoPriceAvailable);
+        }
 
-            Ok(median(fresh_prices))
-        })
+        Ok(median(fresh_prices))
     }
 
     /// Full price health, computed from the same per-feeder submission set
@@ -539,15 +608,18 @@ impl TwapOracle {
 
     /// Converts a nominal token amount into its fiat equivalent.
     ///
-    /// **Nested-lock warning:** This method calls `get_twap_price`
-    /// internally, which acquires and releases its own re-entrancy guard.
-    /// If this method is ever wrapped in an outer guard (e.g., via a
-    /// `with_guard` call), the depth counter will already be at 1 and the
-    /// nested `get_twap_price` call will deadlock with `OracleLocked`.
-    /// Do NOT add a guard to this function without first refactoring
-    /// `get_twap_price` to accept an optional pre-acquired lock.
+    /// **Nested-lock warning:** The public entrypoint takes the oracle
+    /// re-entrancy guard, but it calls the unguarded inner helper rather than
+    /// re-entering `get_twap_price` itself. This keeps the aggregation logic in
+    /// one place while preserving the guard.
     pub fn calculate_fiat_stream_payout(env: Env, token_amount: u64) -> Result<u64, Error> {
-        let current_price = Self::get_twap_price(env.clone())?;
+        with_guard(&env, || {
+            Self::calculate_fiat_stream_payout_inner(env.clone(), token_amount)
+        })
+    }
+
+    fn calculate_fiat_stream_payout_inner(env: Env, token_amount: u64) -> Result<u64, Error> {
+        let current_price = Self::get_twap_price_inner(env.clone())?;
 
         let config: OracleConfig = env
             .storage()
@@ -1032,6 +1104,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1049,6 +1123,8 @@ mod tests {
             decimals: 39,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         let result = client.try_configure_oracle(&admin, &config);
         assert_eq!(result, Err(Ok(Error::InvalidDecimals)));
@@ -1063,6 +1139,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 0,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         let result = client.try_configure_oracle(&admin, &config);
         assert_eq!(result, Err(Ok(Error::InvalidMaxStaleness)));
@@ -1128,6 +1206,90 @@ mod tests {
         assert_eq!(result, Err(Ok(Error::InvalidPrice)));
     }
 
+    // ── Issue #226: max_price upper-bound sanity check ──────────────────
+
+    #[test]
+    fn submit_price_rejects_price_above_max_price() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 1_000_000_000_000_000_000,
+            min_submit_interval: 0,
+        };
+        client.configure_oracle(&admin, &config);
+
+        let feeder = Address::generate(&env);
+        client.grant_role(&admin, &Role::PriceFeeder, &feeder);
+
+        // A price just above the ceiling must be rejected.
+        let result = client.try_submit_price(&feeder, &1_000_000_000_000_000_001);
+        assert_eq!(result, Err(Ok(Error::PriceExceedsMaxPrice)));
+
+        // A wildly out-of-range price (orders of magnitude too large) is also rejected.
+        let result = client.try_submit_price(&feeder, &u64::MAX);
+        assert_eq!(result, Err(Ok(Error::PriceExceedsMaxPrice)));
+    }
+
+    #[test]
+    fn submit_price_accepts_price_at_or_below_max_price() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+        grant_admin_feeder(&client, &admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 1_000_000_000_000_000_000,
+            min_submit_interval: 0,
+        };
+        client.configure_oracle(&admin, &config);
+
+        // Exactly at the ceiling is allowed.
+        client.submit_price(&admin, &1_000_000_000_000_000_000);
+        assert_eq!(client.get_twap_price(), 1_000_000_000_000_000_000);
+
+        // Below the ceiling is allowed.
+        client.submit_price(&admin, &500_000_000);
+        assert_eq!(client.get_twap_price(), 500_000_000);
+    }
+
+    #[test]
+    fn submit_price_accepts_any_price_when_max_price_is_zero() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+        grant_admin_feeder(&client, &admin);
+
+        let config = OracleConfig {
+            decimals: 0,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
+        };
+        client.configure_oracle(&admin, &config);
+
+        // `max_price == 0` disables the ceiling, so even u64::MAX is accepted.
+        client.submit_price(&admin, &u64::MAX);
+        assert_eq!(client.get_twap_price(), u64::MAX);
+    }
+
+    #[test]
+    fn submit_price_without_config_has_no_ceiling() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+        grant_admin_feeder(&client, &admin);
+
+        // Before `configure_oracle`, there is no ceiling to enforce, so
+        // submission still succeeds (backward-compatible behavior).
+        let result = client.try_submit_price(&admin, &100);
+        assert!(result.is_ok());
+    }
+
     #[test]
     fn get_twap_price_requires_config() {
         let (_env, client, _admin) = setup();
@@ -1144,6 +1306,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1161,6 +1325,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 60,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1191,6 +1357,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1210,6 +1378,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1229,6 +1399,8 @@ mod tests {
             decimals: 0,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1248,6 +1420,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -1335,6 +1509,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -1386,6 +1562,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -1597,6 +1775,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         let result = client.try_configure_oracle(&admin, &config);
         assert_eq!(result, Err(Ok(Error::NotAuthorized)));
@@ -1615,6 +1795,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1641,6 +1823,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1664,6 +1848,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 60,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1700,6 +1886,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 60,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1733,6 +1921,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -1770,6 +1960,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1787,6 +1979,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 60,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -1824,6 +2018,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1840,6 +2036,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1885,6 +2083,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1932,6 +2132,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -1981,6 +2183,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -2011,6 +2215,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -2022,6 +2228,8 @@ mod tests {
             decimals: 6,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &new_config);
 
@@ -2039,6 +2247,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -2050,6 +2260,8 @@ mod tests {
             decimals: 8,
             asset_peg: 2,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &new_config);
 
@@ -2067,6 +2279,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
         client.submit_price(&admin, &50_000_000);
@@ -2078,6 +2292,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 600,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &new_config);
 
@@ -2096,6 +2312,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -2134,6 +2352,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -2157,6 +2377,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -2190,6 +2412,8 @@ mod tests {
             decimals: 8,
             asset_peg: 1,
             max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0,
         };
         client.configure_oracle(&admin, &config);
 
@@ -2209,5 +2433,172 @@ mod tests {
         client.grant_role(&admin, &Role::PriceFeeder, &f1);
         client.submit_price(&f1, &250_000_000);
         assert_eq!(client.get_twap_price(), 250_000_000);
+    }
+
+    #[test]
+    fn submit_price_rejected_before_min_submit_interval_elapses() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 60, // feeder must wait 60 s between submissions
+        };
+        client.configure_oracle(&admin, &config);
+
+        let feeder = Address::generate(&env);
+        client.grant_role(&admin, &Role::PriceFeeder, &feeder);
+
+        // First submission always succeeds (no prior entry for this feeder).
+        client.submit_price(&feeder, &100_000_000);
+
+        // Immediate re-submission within the interval must be rejected.
+        let result = client.try_submit_price(&feeder, &100_000_000);
+        assert_eq!(result, Err(Ok(Error::SubmitTooSoon)));
+
+        // Advance ledger time by less than the interval — still rejected.
+        let submitted_at = env.ledger().timestamp();
+        env.ledger().set(LedgerInfo {
+            timestamp: submitted_at + 59,
+            protocol_version: 21,
+            sequence_number: 1,
+            network_id: Default::default(),
+            base_reserve: 10,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_312_000,
+        });
+        let result = client.try_submit_price(&feeder, &100_000_001);
+        assert_eq!(result, Err(Ok(Error::SubmitTooSoon)));
+    }
+
+    #[test]
+    fn submit_price_allowed_after_min_submit_interval_elapses() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 60,
+        };
+        client.configure_oracle(&admin, &config);
+
+        let feeder = Address::generate(&env);
+        client.grant_role(&admin, &Role::PriceFeeder, &feeder);
+
+        client.submit_price(&feeder, &100_000_000);
+        let submitted_at = env.ledger().timestamp();
+
+        // Advance exactly to the interval boundary — should be allowed.
+        env.ledger().set(LedgerInfo {
+            timestamp: submitted_at + 60,
+            protocol_version: 21,
+            sequence_number: 1,
+            network_id: Default::default(),
+            base_reserve: 10,
+            min_temp_entry_ttl: 16,
+            min_persistent_entry_ttl: 4096,
+            max_entry_ttl: 6_312_000,
+        });
+        let result = client.try_submit_price(&feeder, &200_000_000);
+        assert!(
+            result.is_ok(),
+            "submit after exactly min_submit_interval must succeed"
+        );
+
+        // Updated price is now reflected in the TWAP.
+        assert_eq!(client.get_twap_price(), 200_000_000);
+    }
+
+    #[test]
+    fn submit_price_zero_interval_disables_rate_limiting() {
+        let (_env, client, admin) = setup();
+        client.initialize(&admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 0, // rate-limiting disabled
+        };
+        client.configure_oracle(&admin, &config);
+
+        let feeder = Address::generate(&_env);
+        client.grant_role(&admin, &Role::PriceFeeder, &feeder);
+
+        // Rapid back-to-back submissions must all succeed when interval == 0.
+        client.submit_price(&feeder, &100_000_000);
+        client.submit_price(&feeder, &110_000_000);
+        client.submit_price(&feeder, &120_000_000);
+
+        // Latest price wins.
+        assert_eq!(client.get_twap_price(), 120_000_000);
+    }
+
+    #[test]
+    fn min_submit_interval_is_per_feeder_not_global() {
+        let (env, client, admin) = setup();
+        client.initialize(&admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 60,
+        };
+        client.configure_oracle(&admin, &config);
+
+        let f1 = Address::generate(&env);
+        let f2 = Address::generate(&env);
+        client.grant_role(&admin, &Role::PriceFeeder, &f1);
+        client.grant_role(&admin, &Role::PriceFeeder, &f2);
+
+        // f1 submits.
+        client.submit_price(&f1, &100_000_000);
+
+        // f1 is rate-limited, but f2 (who hasn't submitted before) must succeed
+        // regardless — the cooldown is per-feeder, not global.
+        let result = client.try_submit_price(&f2, &200_000_000);
+        assert!(
+            result.is_ok(),
+            "a different feeder must not be rate-limited by f1's submission"
+        );
+
+        // f1 is still blocked.
+        let result = client.try_submit_price(&f1, &100_000_001);
+        assert_eq!(result, Err(Ok(Error::SubmitTooSoon)));
+    }
+
+    #[test]
+    fn first_submission_always_succeeds_regardless_of_interval() {
+        let (_env, client, admin) = setup();
+        client.initialize(&admin);
+
+        let config = OracleConfig {
+            decimals: 8,
+            asset_peg: 1,
+            max_staleness: 300,
+            max_price: 0,
+            min_submit_interval: 3600, // very long interval
+        };
+        client.configure_oracle(&admin, &config);
+
+        let feeder = Address::generate(&_env);
+        client.grant_role(&admin, &Role::PriceFeeder, &feeder);
+
+        // No prior submission exists — should always be allowed.
+        let result = client.try_submit_price(&feeder, &100_000_000);
+        assert!(
+            result.is_ok(),
+            "first-ever submission must bypass the interval check"
+        );
     }
 }
